@@ -1,0 +1,24 @@
+node_modules
+.next
+.env
+.env.local
+data/
+*.db
+*.tsbuildinfo
+.agents/
+.claude/
+.taste-skill/
+.scratch/
+AGENTS.md
+skills-lock.json
+PRD_1_THE_LONG_CON.md
+tsconfig.tsbuildinfo
+next-env.d.ts
+
+# local tooling, secrets and logs
+.env*
+!.env.example
+.vercel/
+*.log
+*.pem
+coverage/
