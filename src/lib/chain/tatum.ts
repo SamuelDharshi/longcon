@@ -2,7 +2,7 @@ import { ChannelCredentials } from "@grpc/grpc-js";
 import { GrpcTransport } from "@protobuf-ts/grpc-transport";
 import { SuiGrpcClient } from "@mysten/sui/grpc";
 import { config } from "../config";
-import { getDb } from "../db";
+import { run } from "../db";
 
 let grpc: SuiGrpcClient | undefined;
 
@@ -52,10 +52,10 @@ function isNotFound(e: unknown): boolean {
   return err?.code === "NOT_FOUND" || NOT_FOUND.test(String(err?.message ?? e));
 }
 
-function record(tool: string, player: string | null, request: string, ok: boolean, summary: string, started: number) {
-  getDb()
-    .prepare("INSERT INTO tatum_log (player, tool, request, ok, summary, ms, at) VALUES (?,?,?,?,?,?,?)")
-    .run(player, tool, request, ok ? 1 : 0, summary, Date.now() - started, Date.now());
+async function record(tool: string, player: string | null, request: string, ok: boolean, summary: string, started: number) {
+  await run("INSERT INTO tatum_log (player, tool, request, ok, summary, ms, at) VALUES (?,?,?,?,?,?,?)", [
+    player, tool, request, ok ? 1 : 0, summary, Date.now() - started, Date.now(),
+  ]);
 }
 
 async function withBackoff<T>(fn: () => Promise<T>, tries = 3): Promise<T> {
@@ -99,15 +99,15 @@ export async function trace(digest: string, player: string | null = null): Promi
         amount: b.amount ?? "0",
       })),
     };
-    record("trace", player, digest, true, `found · sender ${out.sender} · ${out.balanceChanges.length} balance changes`, started);
+    await record("trace", player, digest, true, `found · sender ${out.sender} · ${out.balanceChanges.length} balance changes`, started);
     return out;
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     if (isNotFound(e)) {
-      record("trace", player, digest, true, "digest does not exist", started);
+      await record("trace", player, digest, true, "digest does not exist", started);
       return { exists: false, digest, balanceChanges: [] };
     }
-    record("trace", player, digest, false, msg, started);
+    await record("trace", player, digest, false, msg, started);
     throw e;
   }
 }
@@ -120,25 +120,25 @@ export async function whois(input: string, player: string | null = null): Promis
     if (isAddress) {
       const rev = await withBackoff(() => client().nameService.reverseLookupName({ address: input }).response);
       const name = rev.record?.name;
-      record("whois", player, input, true, name ? `reverse → ${name}` : "no SuiNS name", started);
+      await record("whois", player, input, true, name ? `reverse → ${name}` : "no SuiNS name", started);
       return { address: input, resolved: !!name, reverseNames: name ? [name] : [] };
     }
     const name = input.toLowerCase().endsWith(".sui") ? input.toLowerCase() : `${input.toLowerCase()}.sui`;
     const res = await withBackoff(() => client().nameService.lookupName({ name }).response);
     const address = res.record?.targetAddress;
     if (!address) {
-      record("whois", player, name, true, "name not registered", started);
+      await record("whois", player, name, true, "name not registered", started);
       return { name, resolved: false };
     }
-    record("whois", player, name, true, `→ ${address}`, started);
+    await record("whois", player, name, true, `→ ${address}`, started);
     return { name, address, resolved: true };
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     if (isNotFound(e)) {
-      record("whois", player, input, true, "name not registered", started);
+      await record("whois", player, input, true, "name not registered", started);
       return { name: input, resolved: false };
     }
-    record("whois", player, input, false, msg, started);
+    await record("whois", player, input, false, msg, started);
     throw e;
   }
 }
@@ -162,10 +162,10 @@ export async function screen(address: string, chain: string, player: string | nu
         : status === "valid"
           ? "no malicious flag found"
           : "no verdict";
-    record("screen", player, `${chain}:${address}`, true, detail, started);
+    await record("screen", player, `${chain}:${address}`, true, detail, started);
     return { address, chain, status, detail, raw: res };
   } catch (e) {
-    record("screen", player, `${chain}:${address}`, false, String((e as Error).message), started);
+    await record("screen", player, `${chain}:${address}`, false, String((e as Error).message), started);
     throw e;
   }
 }
@@ -184,14 +184,14 @@ export async function balance(address: string, player: string | null = null): Pr
     const res = await withBackoff(() => client().stateService.listBalances({ owner: address }).response);
     const coinTypes = (res.balances ?? []).map((b) => ({ coinType: b.coinType ?? "", balance: String(b.balance ?? "0") }));
     const sui = Number(coinTypes.find((c) => c.coinType.endsWith("::sui::SUI"))?.balance ?? 0) / 1e9;
-    record("balance", player, address, true, `${sui} SUI across ${coinTypes.length} coin types`, started);
+    await record("balance", player, address, true, `${sui} SUI across ${coinTypes.length} coin types`, started);
     return { address, sui, coinTypes };
   } catch (e) {
     if (isNotFound(e)) {
-      record("balance", player, address, true, "no balances", started);
+      await record("balance", player, address, true, "no balances", started);
       return { address, sui: 0, coinTypes: [] };
     }
-    record("balance", player, address, false, String((e as Error).message), started);
+    await record("balance", player, address, false, String((e as Error).message), started);
     throw e;
   }
 }

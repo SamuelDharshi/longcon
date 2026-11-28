@@ -1,4 +1,4 @@
-import { getDb } from "../db";
+import { run } from "../db";
 import type { OfferSpec } from "./types";
 
 /**
@@ -42,10 +42,8 @@ export function acceptParaphrase(original: string[], candidate: unknown): candid
   return true;
 }
 
-function log(offerId: string, outcome: "used" | "fallback" | "error", note: string) {
-  const db = getDb();
-  db.exec("CREATE TABLE IF NOT EXISTS llm_log (id INTEGER PRIMARY KEY AUTOINCREMENT, offer_id TEXT, outcome TEXT, note TEXT, at INTEGER)");
-  db.prepare("INSERT INTO llm_log (offer_id, outcome, note, at) VALUES (?,?,?,?)").run(offerId, outcome, note.slice(0, 200), Date.now());
+async function log(offerId: string, outcome: "used" | "fallback" | "error", note: string) {
+  await run("INSERT INTO llm_log (offer_id, outcome, note, at) VALUES (?,?,?,?)", [offerId, outcome, note.slice(0, 200), Date.now()]);
 }
 
 const SYSTEM = [
@@ -82,12 +80,12 @@ export async function paraphraseOffer(offer: OfferSpec): Promise<OfferSpec> {
   try {
     const candidate = await ask(offer.messages);
     if (acceptParaphrase(offer.messages, candidate)) {
-      log(offer.id, "used", "reworded");
+      await log(offer.id, "used", "reworded");
       return { ...offer, messages: candidate };
     }
-    log(offer.id, "fallback", "failed validation");
+    await log(offer.id, "fallback", "failed validation");
   } catch (e) {
-    log(offer.id, "error", String((e as Error).message));
+    await log(offer.id, "error", String((e as Error).message));
   }
   return offer;
 }

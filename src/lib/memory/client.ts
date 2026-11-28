@@ -1,7 +1,8 @@
 import { MemWal } from "@mysten-incubation/memwal";
+import { after } from "next/server";
 import { randomUUID } from "node:crypto";
 import { config } from "../config";
-import { getDb } from "../db";
+import { all, get, run } from "../db";
 
 export const NS = {
   dossier: (p: string) => `vesper:dossier:${p}`,
@@ -40,11 +41,13 @@ export interface OutboxRow {
   updated_at: number;
 }
 
-function update(id: string, patch: Partial<OutboxRow>) {
-  const keys = Object.keys(patch);
-  getDb()
-    .prepare(`UPDATE outbox SET ${keys.map((k) => `${k} = @${k}`).join(", ")}, updated_at = @now WHERE id = @id`)
-    .run({ ...patch, id, now: Date.now() });
+async function update(id: string, patch: Partial<OutboxRow>) {
+  const keys = Object.keys(patch) as (keyof OutboxRow)[];
+  await run(`UPDATE outbox SET ${keys.map((k) => `${k} = ?`).join(", ")}, updated_at = ? WHERE id = ?`, [
+    ...keys.map((k) => patch[k] ?? null),
+    Date.now(),
+    id,
+  ]);
 }
 
 /** One writer at a time: the relayer allows 60 weighted requests a minute per delegate key. */
@@ -58,57 +61,84 @@ function retryAfterMs(e: unknown): number | null {
 }
 
 async function drain(id: string) {
-  const row = getDb().prepare("SELECT * FROM outbox WHERE id = ?").get(id) as unknown as OutboxRow;
+  const row = await get<OutboxRow>("SELECT * FROM outbox WHERE id = ?", [id]);
+  if (!row || row.status === "stored") return;
   const m = memwal(row.namespace);
-  let attempt = row.attempts;
+  let attempt = Number(row.attempts);
   while (attempt < 5) {
     try {
       attempt++;
-      update(id, { attempts: attempt });
+      await update(id, { attempts: attempt });
       const accepted = await m.remember(row.text, { idempotencyKey: id });
-      update(id, { status: "accepted", job_id: accepted.job_id, error: null });
+      await update(id, { status: "accepted", job_id: accepted.job_id, error: null });
       const done = await m.waitForRememberJob(accepted.job_id, { timeoutMs: 120_000, pollIntervalMs: 2500 });
-      update(id, { status: "stored", blob_id: done.blob_id });
+      await update(id, { status: "stored", blob_id: done.blob_id });
       return;
     } catch (e) {
-      update(id, { error: String((e as Error).message ?? e) });
+      await update(id, { error: String((e as Error).message ?? e) });
       const wait = retryAfterMs(e);
       if (wait) attempt--; // being told to wait is not a failed attempt
       await new Promise((r) => setTimeout(r, wait ?? 1500 * attempt));
     }
   }
-  update(id, { status: "failed" });
+  await update(id, { status: "failed" });
 }
 
-/** Re-queue writes that failed or were left unfinished (for example after a restart). */
-export function resumePending(player?: string) {
-  const rows = getDb()
-    .prepare(`SELECT id FROM outbox WHERE status IN ('queued','accepted','failed') ${player ? "AND player = ?" : ""} ORDER BY created_at`)
-    .all(...(player ? [player] : [])) as { id: string }[];
+/** Queue a write, and on serverless keep the function alive until the queue has drained. */
+function enqueue(id: string) {
+  chain = chain.then(() => drain(id)).catch(() => {});
+  const pending = chain;
+  try {
+    after(() => pending);
+  } catch {
+    /* not inside a request (scripts, server start): the process stays alive on its own */
+  }
+}
+
+async function requeue(rows: { id: string }[]) {
   for (const r of rows) {
-    update(r.id, { status: "queued", attempts: 0 });
-    chain = chain.then(() => drain(r.id)).catch(() => {});
+    await update(r.id, { status: "queued", attempts: 0 });
+    enqueue(r.id);
   }
   return rows.length;
 }
 
+/** Re-queue writes that failed or were left unfinished (for example after a restart). */
+export async function resumePending(player?: string) {
+  const rows = await all<{ id: string }>(
+    `SELECT id FROM outbox WHERE status IN ('queued','accepted','failed') ${player ? "AND player = ?" : ""} ORDER BY created_at`,
+    player ? [player] : [],
+  );
+  return requeue(rows);
+}
+
+/** A serverless function can be stopped mid-write. Anything untouched for a while is picked up again. */
+export async function resumeStale(ids: string[], olderThanMs = 180_000) {
+  if (ids.length === 0) return 0;
+  const rows = await all<{ id: string }>(
+    `SELECT id FROM outbox WHERE id IN (${ids.map(() => "?").join(",")}) AND status IN ('queued','accepted') AND updated_at < ?`,
+    [...ids, Date.now() - olderThanMs],
+  );
+  return requeue(rows);
+}
+
 /** Persist to the outbox first, then push to Walrus in the background: queued → accepted → stored. */
-export function remember(player: string, namespace: string, text: string): string {
+export async function remember(player: string, namespace: string, text: string): Promise<string> {
   const id = randomUUID();
   const now = Date.now();
-  getDb()
-    .prepare("INSERT INTO outbox (id, player, namespace, text, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?)")
-    .run(id, player, namespace, text, "queued", now, now);
-  chain = chain.then(() => drain(id)).catch(() => {});
+  await run("INSERT INTO outbox (id, player, namespace, text, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?)", [
+    id, player, namespace, text, "queued", now, now,
+  ]);
+  enqueue(id);
   return id;
 }
 
 /** Block until every queued write for this player is stored (or failed). */
 export async function flush(player: string, timeoutMs = 150_000) {
   const end = Date.now() + timeoutMs;
-  const q = getDb().prepare("SELECT COUNT(*) AS n FROM outbox WHERE player = ? AND status IN ('queued','accepted')");
   while (Date.now() < end) {
-    if ((q.get(player) as { n: number }).n === 0) return;
+    const row = await get<{ n: number }>("SELECT COUNT(*) AS n FROM outbox WHERE player = ? AND status IN ('queued','accepted')", [player]);
+    if (!row || Number(row.n) === 0) return;
     await new Promise((r) => setTimeout(r, 750));
   }
 }
@@ -125,9 +155,9 @@ export async function recall(player: string, namespace: string, query: string, t
   const started = Date.now();
   const res = await memwal(namespace).recall({ query, topK, namespace });
   const results = res.results as RecalledMemory[];
-  getDb()
-    .prepare("INSERT INTO recall_log (player, namespace, query, returned, blob_ids, ms, at) VALUES (?,?,?,?,?,?,?)")
-    .run(player, namespace, query, results.length, JSON.stringify(results.map((r) => r.blob_id)), Date.now() - started, Date.now());
+  await run("INSERT INTO recall_log (player, namespace, query, returned, blob_ids, ms, at) VALUES (?,?,?,?,?,?,?)", [
+    player, namespace, query, results.length, JSON.stringify(results.map((r) => r.blob_id)), Date.now() - started, Date.now(),
+  ]);
   return results;
 }
 
@@ -155,19 +185,17 @@ export function parseTagged<T>(tag: string, memories: RecalledMemory[]): (T & { 
 }
 
 /**
- * The outbox is durable but the writer lives in this process. When the Next server starts (or restarts), pick up
- * anything that was queued or half-written, so a restart never loses a memory. Idempotency keys stop duplicates.
+ * The outbox is durable but the writer lives in the server process. On a long-running server, a restart picks up
+ * anything queued or half-written. Serverless instances rely on resumeStale() instead.
  */
 const g = globalThis as unknown as { __longconBooted?: boolean };
-if (process.env.NEXT_RUNTIME === "nodejs" && !g.__longconBooted) {
+if (process.env.NEXT_RUNTIME === "nodejs" && !process.env.VERCEL && !g.__longconBooted) {
   g.__longconBooted = true;
   setTimeout(() => {
-    try {
-      const n = resumePending();
-      if (n > 0) console.log(`[memory] resumed ${n} unfinished Walrus writes`);
-    } catch {
-      /* the database is not configured yet; the next request will try again */
-      g.__longconBooted = false;
-    }
+    void resumePending()
+      .then((n) => n > 0 && console.log(`[memory] resumed ${n} unfinished Walrus writes`))
+      .catch(() => {
+        g.__longconBooted = false;
+      });
   }, 1500);
 }

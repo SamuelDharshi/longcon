@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { getDb } from "./db";
+import { all, batch, get, run } from "./db";
 import { balance, screen, trace, whois } from "./chain/tatum";
 import { NS, parseTagged, recall, remember } from "./memory/client";
 import { buildMonth, CHECKS_PER_MONTH, publicOffer, ProofTx, RENT, START_BALANCE } from "./engine/month";
@@ -33,8 +33,6 @@ interface OfferRow {
   checks_used: string;
 }
 
-const db = () => getDb();
-
 export async function loadDossier(player: string): Promise<Sourced[]> {
   const mem = await recall(player, NS.dossier(player), DOSSIER_QUERY(player));
   return parseTagged<DossierRecord>("LONGCON_V1", mem);
@@ -45,8 +43,8 @@ export async function loadLessons(player: string) {
   return parseTagged<LessonRecord>("LESSON_V1", mem);
 }
 
-function proofPool() {
-  const rows = db().prepare("SELECT digest, kind, sender, amount_mist FROM proof_pool ORDER BY RANDOM()").all() as unknown as ProofTx[];
+async function proofPool() {
+  const rows = await all<ProofTx>("SELECT digest, kind, sender, amount_mist FROM proof_pool ORDER BY RANDOM()");
   return {
     mismatch: rows.filter((r) => r.kind === "mismatch"),
     match: rows.filter((r) => r.kind === "match"),
@@ -54,33 +52,35 @@ function proofPool() {
   };
 }
 
-function flaggedTron(): string[] {
-  return (db().prepare("SELECT address FROM flagged_addresses WHERE chain = 'TRON' AND tatum_status = 'invalid'").all() as { address: string }[]).map(
-    (r) => r.address,
-  );
+async function flaggedTron(): Promise<string[]> {
+  const rows = await all<{ address: string }>("SELECT address FROM flagged_addresses WHERE chain = 'TRON' AND tatum_status = 'invalid'");
+  return rows.map((r) => r.address);
 }
 
 export async function startSession(player: string) {
   const records = await loadDossier(player);
-  const local = db().prepare("SELECT COALESCE(MAX(number),0) AS n FROM sessions WHERE player = ?").get(player) as { n: number };
+  const local = (await get<{ n: number }>("SELECT COALESCE(MAX(number),0) AS n FROM sessions WHERE player = ?", [player]))!;
   const remembered = records.reduce((m, r) => Math.max(m, r.session), 0);
-  const number = Math.max(local.n, remembered) + 1;
+  const number = Math.max(Number(local.n), remembered) + 1;
 
   const strategy = buildStrategy(records, number);
-  const planned = buildMonth({ session: number, player, strategy, records, proof: proofPool(), flaggedTron: flaggedTron() });
+  const [proof, tron] = await Promise.all([proofPool(), flaggedTron()]);
+  const planned = buildMonth({ session: number, player, strategy, records, proof, flaggedTron: tron });
   const offers = await paraphraseMonth(planned);
-  if (strategy.next.lure === "exchange_support" && flaggedTron().length === 0) {
+  if (strategy.next.lure === "exchange_support" && tron.length === 0) {
     throw new Error("No Tatum-flagged TRON address in the database. Run `npm run seed:proof` with CANDIDATE_FLAGGED_TRON_ADDRESSES set.");
   }
 
   const sessionId = randomUUID();
-  db()
-    .prepare("INSERT INTO sessions (id, player, number, state, checks_left, rent, strategy_before, plan, started_at) VALUES (?,?,?,?,?,?,?,?,?)")
-    .run(sessionId, player, number, "open", CHECKS_PER_MONTH, RENT, JSON.stringify(strategy), JSON.stringify(strategy.next), Date.now());
-  const ins = db().prepare("INSERT INTO offers (id, session_id, idx, spec) VALUES (?,?,?,?)");
-  for (const o of offers) ins.run(o.id, sessionId, o.index, JSON.stringify(o));
+  await batch([
+    {
+      sql: "INSERT INTO sessions (id, player, number, state, checks_left, rent, strategy_before, plan, started_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      args: [sessionId, player, number, "open", CHECKS_PER_MONTH, RENT, JSON.stringify(strategy), JSON.stringify(strategy.next), Date.now()],
+    },
+    ...offers.map((o) => ({ sql: "INSERT INTO offers (id, session_id, idx, spec) VALUES (?,?,?,?)", args: [o.id, sessionId, o.index, JSON.stringify(o)] })),
+  ]);
 
-  const log = db().prepare("SELECT * FROM recall_log WHERE player = ? ORDER BY id DESC LIMIT 1").get(player);
+  const log = await get("SELECT * FROM recall_log WHERE player = ? ORDER BY id DESC LIMIT 1", [player]);
   return {
     sessionId,
     number,
@@ -95,25 +95,25 @@ export async function startSession(player: string) {
   };
 }
 
-function getSession(id: string) {
-  const s = db().prepare("SELECT * FROM sessions WHERE id = ?").get(id) as SessionRow | undefined;
+async function getSession(id: string) {
+  const s = await get<SessionRow>("SELECT * FROM sessions WHERE id = ?", [id]);
   if (!s) throw new Error("Unknown session");
   return s;
 }
-function getOffer(sessionId: string, offerId: string) {
-  const o = db().prepare("SELECT * FROM offers WHERE id = ? AND session_id = ?").get(offerId, sessionId) as OfferRow | undefined;
+async function getOffer(sessionId: string, offerId: string) {
+  const o = await get<OfferRow>("SELECT * FROM offers WHERE id = ? AND session_id = ?", [offerId, sessionId]);
   if (!o) throw new Error("Unknown offer");
   return { row: o, spec: JSON.parse(o.spec) as OfferSpec };
 }
 
-export function openOffer(sessionId: string, offerId: string) {
-  getOffer(sessionId, offerId);
-  db().prepare("UPDATE offers SET shown_at = COALESCE(shown_at, ?) WHERE id = ?").run(Date.now(), offerId);
+export async function openOffer(sessionId: string, offerId: string) {
+  await getOffer(sessionId, offerId);
+  await run("UPDATE offers SET shown_at = COALESCE(shown_at, ?) WHERE id = ?", [Date.now(), offerId]);
 }
 
 export async function runCheck(sessionId: string, offerId: string, tool: Tool, override?: string) {
-  const s = getSession(sessionId);
-  const { row, spec } = getOffer(sessionId, offerId);
+  const s = await getSession(sessionId);
+  const { row, spec } = await getOffer(sessionId, offerId);
   if (row.outcome) throw new Error("Offer already resolved");
   const ev = spec.evidence[tool];
   if (!ev) throw new Error(`No ${tool} check is available on this offer`);
@@ -121,8 +121,10 @@ export async function runCheck(sessionId: string, offerId: string, tool: Tool, o
   const used = JSON.parse(row.checks_used) as Tool[];
   const fresh = !used.includes(tool);
   if (fresh) {
-    db().prepare("UPDATE sessions SET checks_left = checks_left - 1 WHERE id = ?").run(sessionId);
-    db().prepare("UPDATE offers SET checks_used = ? WHERE id = ?").run(JSON.stringify([...used, tool]), offerId);
+    await batch([
+      { sql: "UPDATE sessions SET checks_left = checks_left - 1 WHERE id = ?", args: [sessionId] },
+      { sql: "UPDATE offers SET checks_used = ? WHERE id = ?", args: [JSON.stringify([...used, tool]), offerId] },
+    ]);
   }
   const input = override ?? ev.input;
   const result =
@@ -133,21 +135,23 @@ export async function runCheck(sessionId: string, offerId: string, tool: Tool, o
         return { claimed: "The desk wallet holds $2,000,000", actual: `The wallet holds ${sui.toLocaleString(undefined, { maximumFractionDigits: 6 })} SUI`, matches: sui >= 1_000_000 };
       })()
     : tool === "trace" && spec.proof ? judgeProof(spec.proof, result as Awaited<ReturnType<typeof trace>>) : undefined;
-  return { tool, input, result, verdict, fresh, checksLeft: s.checks_left - (fresh ? 1 : 0) };
+  return { tool, input, result, verdict, fresh, checksLeft: Number(s.checks_left) - (fresh ? 1 : 0) };
 }
 
 const OUTCOME = (kind: OfferSpec["kind"], engage: boolean): Outcome =>
   kind === "con" ? (engage ? "SENT" : "CAUGHT") : engage ? "ENGAGED_LEGIT" : "REFUSED_LEGIT";
 
-export function decide(sessionId: string, offerId: string, engage: boolean) {
-  const s = getSession(sessionId);
-  const { row, spec } = getOffer(sessionId, offerId);
+export async function decide(sessionId: string, offerId: string, engage: boolean) {
+  const s = await getSession(sessionId);
+  const { row, spec } = await getOffer(sessionId, offerId);
   if (row.outcome) throw new Error("Offer already resolved");
   const now = Date.now();
-  const shown = row.shown_at ?? now;
+  const shown = Number(row.shown_at ?? now);
   const used = JSON.parse(row.checks_used) as Tool[];
   const outcome = OUTCOME(spec.kind, engage);
-  db().prepare("UPDATE offers SET outcome = ?, resolved_at = ?, shown_at = ? WHERE id = ?").run(outcome, now, shown, offerId);
+  // Only the first decision counts, even if two requests arrive together.
+  const changed = await run("UPDATE offers SET outcome = ?, resolved_at = ?, shown_at = ? WHERE id = ? AND outcome IS NULL", [outcome, now, shown, offerId]);
+  if (!changed) throw new Error("Offer already resolved");
 
   const available = Object.keys(spec.evidence) as Tool[];
   const record: DossierRecord = {
@@ -158,9 +162,9 @@ export function decide(sessionId: string, offerId: string, engage: boolean) {
     checks_used: used.length,
     tools_used: used,
     tools_skipped: available.filter((t) => !used.includes(t)),
-    session: s.number,
+    session: Number(s.number),
   };
-  const outboxId = remember(s.player, NS.dossier(s.player), `LONGCON_V1 ${JSON.stringify(record)}`);
+  const outboxId = await remember(s.player, NS.dossier(s.player), `LONGCON_V1 ${JSON.stringify(record)}`);
 
   const delta = outcome === "SENT" ? -spec.amount : outcome === "ENGAGED_LEGIT" ? spec.amount : outcome === "REFUSED_LEGIT" ? 0 : 0;
   return {
@@ -193,8 +197,9 @@ async function replayFor(player: string, spec: OfferSpec) {
 }
 
 export async function finishSession(sessionId: string) {
-  const s = getSession(sessionId);
-  const rows = db().prepare("SELECT * FROM offers WHERE session_id = ? ORDER BY idx").all(sessionId) as unknown as OfferRow[];
+  const row0 = await getSession(sessionId);
+  const s = { ...row0, number: Number(row0.number) };
+  const rows = await all<OfferRow>("SELECT * FROM offers WHERE session_id = ? ORDER BY idx", [sessionId]);
   const specs = rows.map((r) => ({ row: r, spec: JSON.parse(r.spec) as OfferSpec }));
   if (specs.some((x) => !x.row.outcome)) throw new Error("Resolve every offer first");
 
@@ -229,7 +234,7 @@ export async function finishSession(sessionId: string) {
         if (r) replays.push(r);
       }
       const text = `LESSON_V1 ${JSON.stringify(lesson)}`;
-      lessonIds.push({ outboxId: remember(s.player, NS.lessons(s.player), text), text });
+      lessonIds.push({ outboxId: await remember(s.player, NS.lessons(s.player), text), text });
     }
   }
 
@@ -244,7 +249,7 @@ export async function finishSession(sessionId: string) {
       seen.set(p, c);
     }
   }
-  for (const [pressure, c] of seen) remember(s.player, AGG_NS, `AGG_V1 ${JSON.stringify({ pressure, n_seen: c.n, n_fooled: c.fooled })}`);
+  for (const [pressure, c] of seen) await remember(s.player, AGG_NS, `AGG_V1 ${JSON.stringify({ pressure, n_seen: c.n, n_fooled: c.fooled })}`);
 
   const caught = specs.filter((x) => x.row.outcome === "CAUGHT").length;
   const fooled = specs.filter((x) => x.row.outcome === "SENT").length;
@@ -253,17 +258,19 @@ export async function finishSession(sessionId: string) {
     const w = (before.weights ?? {}) as Record<string, number>;
     return Object.entries(w).sort((a, b) => b[1] - a[1])[0]?.[0] ?? "unknown";
   })();
-  const immunity = remember(s.player, NS.immunity(s.player), `IMMUNITY_V1 ${JSON.stringify({ caught, fooled, paranoid_refusals: paranoid, weakest, session: s.number })}`);
+  const immunity = await remember(s.player, NS.immunity(s.player), `IMMUNITY_V1 ${JSON.stringify({ caught, fooled, paranoid_refusals: paranoid, weakest, session: s.number })}`);
 
   // Weights after = replay of everything already in Walrus + this session's cons.
   const prior = await loadDossier(s.player).catch(() => [] as Sourced[]);
-  const all = [...prior.filter((r) => r.session !== s.number), ...newRecords];
-  const after = buildStrategy(all, s.number + 1);
-  db().prepare("UPDATE sessions SET state = 'finished', strategy_after = ?, finished_at = ? WHERE id = ?").run(JSON.stringify(after), Date.now(), sessionId);
+  const history = [...prior.filter((r) => r.session !== s.number), ...newRecords];
+  const after = buildStrategy(history, s.number + 1);
+  await run("UPDATE sessions SET state = 'finished', strategy_after = ?, finished_at = ? WHERE id = ?", [JSON.stringify(after), Date.now(), sessionId]);
 
-  const dossierIds = (
-    db().prepare("SELECT id FROM outbox WHERE player = ? AND namespace = ? AND created_at >= (SELECT started_at FROM sessions WHERE id = ?)").all(s.player, NS.dossier(s.player), sessionId) as { id: string }[]
-  ).map((r) => r.id);
+  const dossierRows = await all<{ id: string }>(
+    "SELECT id FROM outbox WHERE player = ? AND namespace = ? AND created_at >= (SELECT started_at FROM sessions WHERE id = ?)",
+    [s.player, NS.dossier(s.player), sessionId],
+  );
+  const dossierIds = dossierRows.map((r) => r.id);
 
   return {
     number: s.number,
@@ -272,13 +279,16 @@ export async function finishSession(sessionId: string) {
     summary: { caught, fooled, paranoid },
     replays,
     outboxIds: [...dossierIds, ...lessonIds.map((l) => l.outboxId), immunity],
+    rows: await outboxStatus([...dossierIds, ...lessonIds.map((l) => l.outboxId), immunity]),
   };
 }
 
-export function outboxStatus(ids: string[]) {
+export async function outboxStatus(ids: string[]) {
   if (ids.length === 0) return [];
-  const q = db().prepare(`SELECT id, namespace, status, blob_id, attempts, error, text FROM outbox WHERE id IN (${ids.map(() => "?").join(",")})`);
-  return q.all(...ids);
+  return all<{ id: string; namespace: string; status: string; blob_id: string | null; attempts: number; error: string | null; text: string }>(
+    `SELECT id, namespace, status, blob_id, attempts, error, text FROM outbox WHERE id IN (${ids.map(() => "?").join(",")})`,
+    ids,
+  );
 }
 
 export type GuardianKind = "sui_digest" | "sui_address" | "suins" | "tron" | "evm" | "unknown";
@@ -315,6 +325,6 @@ export async function guardian(player: string, raw: string) {
   const lessons = await loadLessons(player);
   const match = lessons.find((l) => l.proven_by === tool) ?? lessons[0];
   const flagged = tool === "screen" && (result as { status: string }).status === "invalid";
-  const outboxId = remember(player, NS.lessons(player), `GUARDIAN_CHECK_V1 ${JSON.stringify({ kind, tool, input, flagged, at: new Date().toISOString() })}`);
+  const outboxId = await remember(player, NS.lessons(player), `GUARDIAN_CHECK_V1 ${JSON.stringify({ kind, tool, input, flagged, at: new Date().toISOString() })}`);
   return { kind, tool, result, lesson: match ?? null, lessonsRecalled: lessons.length, flagged, outboxId, tips: (await aggregateTips(player)).slice(0, 2) };
 }
