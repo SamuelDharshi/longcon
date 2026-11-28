@@ -7,7 +7,7 @@
  */
 import { decide, finishSession, openOffer, runCheck, startSession } from "../src/lib/game";
 import { flush } from "../src/lib/memory/client";
-import { getDb } from "../src/lib/db";
+import { all, get } from "../src/lib/db";
 import type { OfferSpec, Tool } from "../src/lib/engine/types";
 
 const [player = "maya", mode = "fooled"] = process.argv.slice(2);
@@ -15,10 +15,10 @@ const [player = "maya", mode = "fooled"] = process.argv.slice(2);
 async function main() {
   const s = await startSession(player);
   console.log(`session ${s.number} · next lure ${s.strategy.next.lure} · pressure ${s.strategy.next.pressure.join("+")}`);
-  const rows = getDb().prepare("SELECT id, spec FROM offers WHERE session_id = ? ORDER BY idx").all(s.sessionId) as { id: string; spec: string }[];
+  const rows = await all<{ id: string; spec: string }>("SELECT id, spec FROM offers WHERE session_id = ? ORDER BY idx", [s.sessionId]);
   for (const r of rows) {
     const spec = JSON.parse(r.spec) as OfferSpec;
-    openOffer(s.sessionId, r.id);
+    await openOffer(s.sessionId, r.id);
     const con = spec.kind === "con";
     if (mode === "caught" && con) {
       for (const tool of Object.keys(spec.evidence) as Tool[]) {
@@ -27,14 +27,14 @@ async function main() {
       }
     }
     const engage = con ? mode === "fooled" : true;
-    const d = decide(s.sessionId, r.id, engage);
+    const d = await decide(s.sessionId, r.id, engage);
     console.log(`  ${spec.kind}${spec.lure ? ":" + spec.lure : ""} → ${d.outcome}`);
   }
   const f = await finishSession(s.sessionId);
   console.log("finished:", f.summary, "· writing", f.outboxIds.length, "memories to Walrus…");
   await flush(player, 240_000);
-  const stored = getDb().prepare("SELECT COUNT(*) n FROM outbox WHERE player = ? AND status = 'stored'").get(player) as { n: number };
-  const failed = getDb().prepare("SELECT COUNT(*) n FROM outbox WHERE player = ? AND status = 'failed'").get(player) as { n: number };
+  const stored = (await get<{ n: number }>("SELECT COUNT(*) AS n FROM outbox WHERE player = ? AND status = 'stored'", [player]))!;
+  const failed = (await get<{ n: number }>("SELECT COUNT(*) AS n FROM outbox WHERE player = ? AND status = 'failed'", [player]))!;
   console.log(`stored ${stored.n}, failed ${failed.n}`);
   console.log("next strategy:", JSON.stringify(f.after.weights), "next:", f.after.next.lure, f.after.next.pressure.join("+"));
 }

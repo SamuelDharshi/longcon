@@ -293,6 +293,14 @@ npm run dev
 | `PARAPHRASE_ENABLED`, `ANTHROPIC_API_KEY` | optional dialogue rewording, off by default |
 | `PYTH_ACCESS_TOKEN` | only for `npm run register:names` |
 
+### Deploying to Vercel
+
+1. `vercel link`
+2. Add the variables above to the project's Production environment.
+3. `vercel deploy --prod`
+
+No database service is needed. On Vercel the SQLite file lives in the function's temporary directory, and the verified proof pool ships with the code in `src/lib/seed.json`.
+
 Other scripts:
 
 - `npm test`: engine tests.
@@ -319,7 +327,8 @@ Limits you should know:
 - **Testnet memory does not last.** On 29 November 2026, memories written on 3 November were no longer returned by recall, and the testnet relayer was rejecting new writes with a temporary capacity message. Mainnet is the right home for anything that must persist.
 - Walrus writes run one at a time and take around ten seconds each.
 - "Wipe my dossier" clears local data and moves you to fresh namespaces. The SDK cannot delete Walrus blobs.
-- The app keeps session state in a local SQLite file and payment replay data in memory, so it expects a single long-running server.
+- On Vercel the database is temporary and belongs to one function instance. The open month travels with the browser (encrypted), so play is unaffected, but `/proof` logs and write statuses show only what the answering instance has seen. Memory on Walrus is not affected.
+- `/api/restore`, `/api/wipe` and the paid second opinion have no authentication. Anyone who can reach the site can call them, including spending the team's testnet USDC.
 
 ## Safety
 

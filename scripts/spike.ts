@@ -8,7 +8,7 @@
  */
 import { config } from "../src/lib/config";
 import { recall, remember, flush, NS } from "../src/lib/memory/client";
-import { getDb } from "../src/lib/db";
+import { get } from "../src/lib/db";
 import { screen, trace, whois } from "../src/lib/chain/tatum";
 
 const player = "spike";
@@ -20,13 +20,9 @@ async function main() {
 
   console.log("1. MemWal");
   const marker = `SPIKE_V1 ${JSON.stringify({ at: new Date().toISOString(), note: "urgency worked" })}`;
-  const id = remember(player, NS.dossier(player), marker);
+  const id = await remember(player, NS.dossier(player), marker);
   await flush(player);
-  const row = getDb().prepare("SELECT status, blob_id, error FROM outbox WHERE id = ?").get(id) as {
-    status: string;
-    blob_id: string | null;
-    error: string | null;
-  };
+  const row = (await get<{ status: string; blob_id: string | null; error: string | null }>("SELECT status, blob_id, error FROM outbox WHERE id = ?", [id]))!;
   if (row.status !== "stored") throw new Error(`remember did not reach stored: ${JSON.stringify(row)}`);
   ok(`stored blob ${row.blob_id}`);
   const hits = await recall(player, NS.dossier(player), "urgency worked");
@@ -34,7 +30,7 @@ async function main() {
   ok(`recall returned ${hits.length} memories incl. the new blob`);
 
   console.log("2. Tatum gRPC GetTransaction");
-  const known = getDb().prepare("SELECT digest FROM proof_pool LIMIT 1").get() as { digest: string } | undefined;
+  const known = await get<{ digest: string }>("SELECT digest FROM proof_pool LIMIT 1");
   if (known) {
     const t = await trace(known.digest);
     if (!t.exists) throw new Error("proof-pool digest not found");

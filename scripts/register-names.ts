@@ -10,7 +10,7 @@ import { SuiGrpcClient } from "@mysten/sui/grpc";
 import { Transaction } from "@mysten/sui/transactions";
 import { SuinsClient, SuinsTransaction } from "@mysten/suins";
 import { config } from "../src/lib/config";
-import { getDb } from "../src/lib/db";
+import { run } from "../src/lib/db";
 import { whois } from "../src/lib/chain/tatum";
 
 const NAMES = ["coinvault-support.sui", "coinvault-help.sui", "fundsback-recovery.sui"];
@@ -30,8 +30,6 @@ async function main() {
     throw new Error("PYTH_ACCESS_TOKEN is required: SuiNS prices SUI through a keyed Pyth feed. See the README for how to get one.");
   }
   const suins = new SuinsClient({ client, network: "testnet", pythAccessToken: process.env.PYTH_ACCESS_TOKEN });
-  const db = getDb();
-  db.exec("CREATE TABLE IF NOT EXISTS suins_names (name TEXT PRIMARY KEY, target TEXT NOT NULL, digest TEXT NOT NULL, created_at INTEGER NOT NULL)");
 
   for (const name of NAMES) {
     const have = await whois(name);
@@ -61,7 +59,7 @@ async function main() {
       seen = await whois(name);
     }
     if (!seen.resolved) throw new Error(`Tatum cannot resolve ${name} yet (tx ${digest}).`);
-    db.prepare("INSERT OR REPLACE INTO suins_names (name, target, digest, created_at) VALUES (?,?,?,?)").run(name, seen.address ?? target, digest, Date.now());
+    await run("INSERT OR REPLACE INTO suins_names (name, target, digest, created_at) VALUES (?,?,?,?)", [name, seen.address ?? target, digest, Date.now()]);
     console.log(`  ${name} → ${seen.address}  (tx ${digest})`);
   }
   console.log("done");
