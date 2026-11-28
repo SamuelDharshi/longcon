@@ -28,10 +28,16 @@ export function usePlayer() {
   return { player, setPlayer, ready, address: account?.address ?? null };
 }
 
+/** The open month as the server last sealed it. It travels with each move because servers do not share a disk. */
+const months = new Map<string, { state: string; rev: number }>();
+
 export async function api<T>(url: string, body?: unknown): Promise<T> {
-  const res = await fetch(url, body === undefined ? undefined : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const sent = body as { sessionId?: string } | undefined;
+  const month = sent?.sessionId ? months.get(sent.sessionId) : undefined;
+  const res = await fetch(url, body === undefined ? undefined : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(month ? { ...sent, state: month.state } : body) });
   const json = await res.json();
   if (!res.ok) throw new Error(json.error ?? "Request failed");
+  if (json.state && json.sessionId && json.rev >= (months.get(json.sessionId)?.rev ?? 0)) months.set(json.sessionId, { state: json.state, rev: json.rev });
   return json as T;
 }
 

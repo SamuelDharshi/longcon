@@ -13,14 +13,14 @@ const DISGUISE: Record<string, string> = { exchange_support: "support agent", in
 
 /** Vesper's dossier board after the month: the new memories pinned up, her strategy moving, and what would have caught her. */
 export default function Board({ data, onNext, onGuardian }: { data: any; onNext: () => void; onGuardian: () => void }) {
-  const [rows, setRows] = useState<any[]>([]);
+  const [rows, setRows] = useState<any[]>(data.rows ?? []);
 
   useEffect(() => {
     let stop = false;
     const tick = async () => {
       const r = await api<any[]>(`/api/outbox?ids=${data.outboxIds.join(",")}`).catch(() => [] as any[]);
       if (stop) return;
-      setRows(r);
+      setRows((known) => [...known.map((k) => r.find((x) => x.id === k.id) ?? k), ...r.filter((x) => !known.some((k) => k.id === x.id))]);
       if (r.some((x) => x.status === "queued" || x.status === "accepted")) setTimeout(tick, 2500);
     };
     void tick();

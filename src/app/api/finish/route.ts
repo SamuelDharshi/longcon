@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { handle } from "@/lib/http";
+import { handleMonth } from "@/lib/http";
 import { finishSession } from "@/lib/game";
 
-export const maxDuration = 120;
-export const POST = (req: Request) => handle(req, z.object({ sessionId: z.string() }), (b) => finishSession(b.sessionId));
+export const maxDuration = 300;
+export const POST = (req: Request) => handleMonth(req, z.object({ sessionId: z.string() }), (b) => finishSession(b.sessionId));

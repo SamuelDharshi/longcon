@@ -4,7 +4,7 @@ import { screen, trace, whois } from "@/lib/chain/tatum";
 import { paymentsEnabled, PRICE_USDC, sellerGate } from "@/lib/payments/mpp";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 /**
  * The seller agent. It answers 402 Payment Required until a Sui USDC payment (MPP) is verified on-chain,

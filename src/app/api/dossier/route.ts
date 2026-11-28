@@ -5,7 +5,7 @@ import { explorer } from "@/lib/config";
 import { fail } from "@/lib/http";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 export async function GET(req: Request) {
   const p = new URL(req.url).searchParams.get("player");
   if (!p) return NextResponse.json({ error: "player is required" }, { status: 400 });
